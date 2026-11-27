@@ -1,33 +1,157 @@
-#!/bin/bash
-# To Do:
-#  check required dependencies
-#
-if [ -z "$1" ]; then
-        echo "";echo "Usage: `basename $0` [URL]";echo "";
-        exit
-fi
+#!/usr/bin/env bash
+# youtube2mp3 - grab a song from YouTube (or any site yt-dlp knows) as a tagged mp3.
+set -eo pipefail
 
-read -r -p "Would you like the .mp3 file saved to your Music folder? (Alternatively, it will be saved in the current working directory) [y/n] " response
-case $response in
-    [yY][eE][sS]|[yY]) 
-        saveDir="~/Music" 
-        ;;
-    *)
-        saveDir="." 
-        ;;
+VERSION=2.0.0
+BIN="$HOME/.local/bin"
+export PATH="$BIN:$HOME/.deno/bin:$PATH"
+
+say() { echo "[+] $*"; }
+die() { echo "[!] $*" >&2; exit 1; }
+has() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  echo "Usage: $(basename "$0") URL"
+  exit 1
+}
+
+case "$1" in
+  -v | --version) echo "$VERSION"; exit ;;
+  "" | -h | --help) usage ;;
 esac
 
-echo "[+] Enter song information for the audio file: "
-echo -n "[?] Artist name: "
-read -e ARTIST
-echo -n "[?] Track title: "
-read -e TITLE
-FILENAME="$ARTIST - $TITLE.mp3"
+if [ "$(uname -s)" = Darwin ] && ! has brew; then
+  die "Homebrew is required on macOS: https://brew.sh"
+fi
 
-echo "[+] Downloading video, extracting audio, and deleting video file"
-youtube-dl -x --audio-format mp3 --audio-quality 128K --exec "mv {} \"$saveDir/$FILENAME\"" "$1"
+pkg_install() {
+  if has brew; then brew install "$@"
+  elif has apt-get; then sudo apt-get update -qq && sudo apt-get install -y "$@"
+  elif has dnf; then sudo dnf install -y "$@"
+  elif has pacman; then sudo pacman -S --noconfirm "$@"
+  elif has zypper; then sudo zypper install -y "$@"
+  else die "No known package manager, install $* yourself"
+  fi
+}
 
-id3v2 -a "$ARTIST" "$saveDir/$FILENAME"
-id3v2 -t "$TITLE" "$saveDir/$FILENAME"
+# Distro packages of yt-dlp go stale fast and YouTube breaks old versions,
+# so outside Homebrew we use the official standalone build.
+install_ytdlp_standalone() {
+  local asset
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-*) asset=yt-dlp_macos ;;
+    Linux-x86_64) asset=yt-dlp_linux ;;
+    Linux-aarch64 | Linux-arm64) asset=yt-dlp_linux_aarch64 ;;
+    *) asset=yt-dlp ;;
+  esac
+  mkdir -p "$BIN"
+  curl -fL --progress-bar -o "$BIN/yt-dlp" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/$asset"
+  chmod +x "$BIN/yt-dlp"
+  hash -r
+}
 
-echo "[!] All done! Enjoy $FILENAME"
+update_ytdlp() {
+  local bin
+  bin=$(command -v yt-dlp)
+  if has brew && [[ $bin == "$(brew --prefix)"/* ]]; then HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew upgrade yt-dlp
+  elif has pipx && pipx list --short 2>/dev/null | grep -q '^yt-dlp '; then pipx upgrade yt-dlp
+  elif has uv && uv tool list 2>/dev/null | grep -q '^yt-dlp '; then uv tool upgrade yt-dlp
+  else yt-dlp -U
+  fi
+}
+
+ensure_ytdlp() {
+  if ! has yt-dlp; then
+    say "Installing yt-dlp"
+    if has brew; then brew install yt-dlp; else install_ytdlp_standalone; fi
+    return
+  fi
+
+  local latest current
+  latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/yt-dlp/yt-dlp/releases/latest) || {
+    echo "[!] Could not check for a newer yt-dlp, using what is installed"
+    return
+  }
+  latest=${latest##*/}
+  current=$(yt-dlp --version)
+  [ "$current" = "$latest" ] && return
+
+  say "Updating yt-dlp $current -> $latest"
+  update_ytdlp || install_ytdlp_standalone
+}
+
+# yt-dlp needs a JavaScript runtime to solve YouTube's challenges. Deno is its default.
+JS=()
+ensure_js() {
+  has deno && return
+  if has node; then
+    JS=(--js-runtimes node)
+    return
+  fi
+  say "Installing Deno, yt-dlp needs it for YouTube"
+  if has brew; then
+    brew install deno
+    return
+  fi
+  local arch
+  case "$(uname -m)" in
+    x86_64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) die "No Deno build for $(uname -m), install deno or node yourself" ;;
+  esac
+  has unzip || pkg_install unzip
+  local zip
+  zip=$(mktemp)
+  curl -fL --progress-bar -o "$zip" "https://github.com/denoland/deno/releases/latest/download/deno-$arch-unknown-linux-gnu.zip"
+  mkdir -p "$BIN"
+  unzip -oq "$zip" -d "$BIN"
+  rm -f "$zip"
+}
+
+# Installers read stdin, keep them off the prompts below.
+ensure_ytdlp </dev/null
+ensure_js </dev/null
+has ffmpeg || { say "Installing ffmpeg"; pkg_install ffmpeg </dev/null; }
+
+read -r -p "[?] Save to ~/Music? Otherwise the current directory [y/N] " answer
+case $answer in
+  [yY]*) dir="$HOME/Music" ;;
+  *) dir="." ;;
+esac
+mkdir -p "$dir"
+
+read -r -e -p "[?] Artist (Enter to use the video's): " ARTIST
+read -r -e -p "[?] Title (Enter to use the video's): " TITLE
+
+# Typed names go into a yt-dlp output template, so % and / need escaping.
+name_part() {
+  local value=${1//\//-}
+  if [ -n "$value" ]; then printf '%s' "${value//\%/%%}"; else printf '%s' "$2"; fi
+}
+name="$(name_part "$ARTIST" '%(artist,uploader)s') - $(name_part "$TITLE" '%(track,title)s')"
+
+pathfile=$(mktemp)
+trap 'rm -f "$pathfile"' EXIT
+
+say "Downloading and converting to mp3"
+yt-dlp ${JS[@]+"${JS[@]}"} \
+  --no-playlist \
+  --extract-audio --audio-format mp3 --audio-quality 0 \
+  --embed-metadata --embed-thumbnail \
+  --output "$dir/$name.%(ext)s" \
+  --print-to-file after_move:filepath "$pathfile" \
+  "$1"
+
+file=$(tail -n 1 "$pathfile")
+[ -f "$file" ] || die "Download failed"
+
+tags=()
+[ -n "$ARTIST" ] && tags+=(-metadata "artist=$ARTIST")
+[ -n "$TITLE" ] && tags+=(-metadata "title=$TITLE")
+if [ ${#tags[@]} -gt 0 ]; then
+  tmp="${file%.mp3}.tagging.mp3"
+  ffmpeg -loglevel error -y -i "$file" -map 0 -c copy -id3v2_version 3 "${tags[@]}" "$tmp"
+  mv "$tmp" "$file"
+fi
+
+echo "[!] All done! Enjoy $file"
